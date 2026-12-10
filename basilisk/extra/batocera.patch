@@ -1,0 +1,552 @@
+diff --git a/BasiliskII/src/SDL/audio_sdl.cpp b/BasiliskII/src/SDL/audio_sdl.cpp
+index d5ba6821..0b1e1ed8 100644
+--- a/BasiliskII/src/SDL/audio_sdl.cpp
++++ b/BasiliskII/src/SDL/audio_sdl.cpp
+@@ -238,7 +238,9 @@ static void stream_func(void *arg, uint8 *stream, int stream_len)
+ 
+ 		// Get size of audio data
+ 		uint32 apple_stream_info = ReadMacInt32(audio_data + adatStreamInfo);
+-		if (apple_stream_info && !main_mute && !speaker_mute) {
++		// Batocera: Mac OS's own mute is ignored (a fresh Mac OS install can start
++		// muted); Batocera's volume and mute control the sound
++		if (apple_stream_info && (getenv("BASILISK_KEEP_MAC_MUTE") ? !main_mute && !speaker_mute : true)) {
+ 			int work_size = ReadMacInt32(apple_stream_info + scd_sampleCount) * (AudioStatus.sample_size >> 3) * AudioStatus.channels;
+ 			D(bug("stream: work_size %d\n", work_size));
+ 			if (work_size > stream_len)
+diff --git a/BasiliskII/src/SDL/video_sdl2.cpp b/BasiliskII/src/SDL/video_sdl2.cpp
+index 3c116e67..78379ffb 100644
+--- a/BasiliskII/src/SDL/video_sdl2.cpp
++++ b/BasiliskII/src/SDL/video_sdl2.cpp
+@@ -910,8 +910,148 @@ static SDL_Surface *init_sdl_video(int width, int height, int depth, Uint32 flag
+     return guest_surface;
+ }
+ 
++#ifndef _WIN32
++// Batocera "game mode": while Mac OS starts up and after the game quits (while
++// Mac OS shuts down), show a splash (the game's box art, BASILISK_SPLASH, a
++// BMP) on black instead of the Mac screen. The game is shown while it is the
++// frontmost program (BASILISK_EXIT_APP, watched in watch_exit_app()).
++static int veil_mode = -1;			// -1 unknown, 0 off, 1 on
++static volatile bool veil_on = false;
++static volatile bool veil_dirty = false;
++static Uint32 veil_since = 0;
++static SDL_Texture *veil_texture = NULL;
++static SDL_Renderer *veil_texture_renderer = NULL;
++static int veil_w = 0, veil_h = 0;
++static Uint32 veil_last_draw = 0;
++static volatile bool veil_started = false;	// the game has appeared (bar full)
++static volatile bool veil_closing = false;	// the game quit: no bar while shutting down
++
++static bool veil_enabled(void)
++{
++	if (veil_mode < 0) {
++		const char *v = getenv("BASILISK_VEIL"), *app = getenv("BASILISK_EXIT_APP");
++		veil_mode = (v && *v && *v != '0' && app && *app) ? 1 : 0;
++		veil_on = veil_mode == 1;
++		veil_since = SDL_GetTicks();
++	}
++	return veil_mode == 1;
++}
++
++static void veil_set(bool on)
++{
++	if (!veil_enabled() || veil_on == on) return;
++	veil_on = on;
++	veil_dirty = true;
++}
++
++static void veil_draw(void)
++{
++	SDL_SetRenderDrawColor(sdl_renderer, 0, 0, 0, 255);
++	SDL_RenderClear(sdl_renderer);
++	if (veil_texture && veil_texture_renderer != sdl_renderer) {
++		SDL_DestroyTexture(veil_texture);	// made for an earlier renderer
++		veil_texture = NULL;
++	}
++	if (!veil_texture && veil_w >= 0) {
++		const char *path = getenv("BASILISK_SPLASH");
++		SDL_Surface *img = (path && *path) ? SDL_LoadBMP(path) : NULL;
++		if (img) {
++			veil_texture = SDL_CreateTextureFromSurface(sdl_renderer, img);
++			veil_texture_renderer = sdl_renderer;
++			veil_w = img->w;
++			veil_h = img->h;
++			SDL_FreeSurface(img);
++		}
++		if (!veil_texture)
++			veil_w = -1;			// no splash: plain black
++	}
++	if (veil_texture) {
++		int ow, oh;
++		SDL_RenderGetLogicalSize(sdl_renderer, &ow, &oh);
++		if (ow <= 0 || oh <= 0)
++			SDL_GetRendererOutputSize(sdl_renderer, &ow, &oh);
++		double scale = SDL_min((ow * 0.8) / veil_w, (oh * 0.8) / veil_h);
++		SDL_Rect r;
++		r.w = (int)(veil_w * scale);
++		r.h = (int)(veil_h * scale);
++		r.x = (ow - r.w) / 2;
++		r.y = (oh - r.h) / 2;
++		SDL_RenderCopy(sdl_renderer, veil_texture, NULL, &r);
++	}
++	// Loading bar: how long Mac OS took to open this game last time
++	// (BASILISK_BOOT_MS), filling ever more slowly towards the end
++	if (!veil_closing) {
++		static double expected = -1;
++		if (expected < 0) {
++			const char *ms = getenv("BASILISK_BOOT_MS");
++			expected = (ms && atoi(ms) > 2000) ? atoi(ms) : 25000;
++		}
++		double t = (SDL_GetTicks() - veil_since) / expected;
++		double frac = veil_started ? 1.0 : (t < 0.9 ? t : 0.9 + 0.09 * (1 - 1 / (1 + 4 * (t - 0.9))));
++		int ow, oh;
++		SDL_RenderGetLogicalSize(sdl_renderer, &ow, &oh);
++		if (ow <= 0 || oh <= 0)
++			SDL_GetRendererOutputSize(sdl_renderer, &ow, &oh);
++		SDL_Rect frame;
++		frame.w = ow / 2;
++		frame.h = SDL_max(6, oh / 60);
++		frame.x = (ow - frame.w) / 2;
++		frame.y = oh - oh / 14 - frame.h;
++		SDL_SetRenderDrawColor(sdl_renderer, 60, 60, 60, 255);
++		SDL_RenderFillRect(sdl_renderer, &frame);
++		SDL_Rect fill = frame;
++		fill.w = (int)(frame.w * frac);
++		SDL_SetRenderDrawColor(sdl_renderer, 230, 230, 230, 255);
++		SDL_RenderFillRect(sdl_renderer, &fill);
++	}
++	SDL_RenderPresent(sdl_renderer);
++}
++
++// Note how long Mac OS took to open the game, for next time's loading bar
++static void veil_note_started(void)
++{
++	if (veil_started) return;
++	veil_started = true;
++	const char *path = getenv("BASILISK_BOOT_TIME_FILE");
++	if (path && *path) {
++		FILE *f = fopen(path, "w");
++		if (f) {
++			fprintf(f, "%u\n", (unsigned)(SDL_GetTicks() - veil_since));
++			fclose(f);
++		}
++	}
++}
++#endif
++
+ static int present_sdl_video()
+ {
++#ifndef _WIN32
++	if (veil_enabled() && veil_on && sdl_renderer) {
++		// the loading bar moves, so redraw ~30 times a second
++		if (veil_dirty || SDL_GetTicks() - veil_last_draw >= 33) {
++			veil_dirty = false;
++			veil_last_draw = SDL_GetTicks();
++			veil_draw();
++		}
++		return 0;
++	}
++	if (veil_enabled() && veil_dirty && SDL_RectEmpty(&sdl_update_video_rect) && sdl_renderer) {
++		veil_dirty = false;
++		if (veil_on) {
++			veil_draw();
++			return 0;
++		}
++		// revealed with nothing new to copy: show the whole current screen
++		if (guest_surface) {
++			SDL_LockMutex(sdl_update_video_mutex);
++			sdl_update_video_rect.x = 0;
++			sdl_update_video_rect.y = 0;
++			sdl_update_video_rect.w = guest_surface->w;
++			sdl_update_video_rect.h = guest_surface->h;
++			SDL_UnlockMutex(sdl_update_video_mutex);
++		}
++	}
++#endif
+ 	if (SDL_RectEmpty(&sdl_update_video_rect)) return 0;
+ 	
+ 	if (!sdl_renderer || !sdl_texture || !guest_surface) {
+@@ -979,6 +1119,13 @@ static int present_sdl_video()
+     sdl_update_video_rect.h = 0;
+     SDL_UnlockMutex(sdl_update_video_mutex);
+ 
++#ifndef _WIN32
++	if (veil_enabled() && veil_on) {
++		veil_dirty = false;
++		veil_draw();			// the Mac screen stays hidden
++		return 0;
++	}
++#endif
+     // Copy the texture to the display
+     if (SDL_RenderCopy(sdl_renderer, sdl_texture, NULL, NULL) != 0) {
+ 		return -1;
+@@ -2335,8 +2482,281 @@ static int SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
+ }
+ 
+ 
++#ifndef _WIN32
++// Batocera clean exit: SIGUSR1 presses the Power key, then Return a moment
++// later to confirm "Shut Down", so Mac OS closes everything and quits.
++#include <signal.h>
++static volatile sig_atomic_t clean_shutdown_request = 0;
++static int clean_shutdown_stage = 0;
++static Uint32 clean_shutdown_ticks = 0;
++static void on_clean_shutdown_signal(int) { clean_shutdown_request = 1; }
++static Uint32 quit_deadline = 0;	// SDL ticks: quit by then (0 = no quit pending)
++// Batocera "exit when the program quits": BASILISK_EXIT_APP names the Mac
++// program (game or installer) that the session is for. Mac OS keeps the name
++// of the running process in the CurApName low-memory global (0x910); once that
++// program has run and then not been seen for 4 seconds, Mac OS is shut down.
++static void normalize_app_name(const char *in, int len, char *out, int out_size)
++{
++	int n = 0;
++	for (int i = 0; i < len && n < out_size - 1; i++) {
++		unsigned char c = in[i];
++		if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) out[n++] = c;
++		else if (c >= 'A' && c <= 'Z') out[n++] = c - 'A' + 'a';
++	}
++	out[n] = 0;
++}
++
++static void watch_exit_app(void)
++{
++	static bool initialized = false, seen = false, done = false;
++	static char want[32];
++	static Uint32 last_check = 0, last_seen = 0, first_seen = 0;
++	if (!initialized) {
++		initialized = true;
++		const char *env = getenv("BASILISK_EXIT_APP");
++		want[0] = 0;
++		if (env) normalize_app_name(env, strlen(env), want, 24);
++	}
++	if (done || !want[0]) return;
++	Uint32 now = SDL_GetTicks();
++	if (now - last_check < 100) return;
++	last_check = now;
++	int len = ReadMacInt8(0x910);
++	if (len <= 0 || len > 31) return;
++	char raw[32], cur[32];
++	for (int i = 0; i < len; i++) raw[i] = ReadMacInt8(0x911 + i);
++	normalize_app_name(raw, len, cur, 24);
++	size_t n = strlen(want) < strlen(cur) ? strlen(want) : strlen(cur);
++	if (n >= 3 && strncmp(want, cur, n) == 0) {
++		if (!seen)
++			first_seen = now;
++		seen = true;
++		last_seen = now;
++		// show the game once it has had a moment to set up its screen
++		if (now - first_seen > 800) {
++			veil_note_started();
++			veil_closing = false;
++			veil_set(false);
++		}
++	} else if (seen && now - last_seen > 4000) {
++		done = true;
++		clean_shutdown_request = 1;
++	} else if (seen && now - last_seen > 250) {
++		veil_closing = true;
++		veil_set(true);			// the game quit: hide Mac OS shutting down
++	} else if (!seen && veil_enabled() && veil_on && now - veil_since > 90000) {
++		veil_set(false);		// the game never started: show Mac OS (a dialog?)
++		veil_mode = 0;
++	}
++}
++
++// Batocera automatic Mac OS install (BASILISK_AUTOINSTALL = "Vol:Folder:App"
++// of the installer on the CD). Once the CD's desktop is up, it opens the
++// installer the way you would from the keyboard (select the desktop, type a
++// name, Command-O, for each folder down to the installer). Then, while the
++// installer is in front, it presses Return whenever the screen has been still
++// for 8 seconds - a dialog waiting for Continue, Agree, Start or Quit; while
++// the installer is copying files the screen keeps changing, so nothing is
++// pressed. When the installer quits, Mac OS shuts down (BASILISK_EXIT_APP).
++static const char *ai_keymap = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
++static int ai_keycode(char c)
++{
++	if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
++	if (c == ' ') return 0x31;
++	for (int i = 0; i < 0x30; i++)
++		if (ai_keymap[i] && ai_keymap[i] == c) return i;
++	return -1;
++}
++
++struct ai_event { Uint32 at; int code; bool down; };
++static ai_event ai_queue[512];
++static int ai_head = 0, ai_tail = 0;
++static Uint32 ai_clock = 0;
++
++static void ai_push(int code, bool down, Uint32 delay)
++{
++	if (ai_tail >= 512 || code < 0) return;
++	ai_clock += delay;
++	ai_queue[ai_tail].at = ai_clock;
++	ai_queue[ai_tail].code = code;
++	ai_queue[ai_tail].down = down;
++	ai_tail++;
++}
++
++static void ai_tap(int code, Uint32 delay) { ai_push(code, true, delay); ai_push(code, false, 60); }
++
++static void ai_cmd(int code, Uint32 delay)		// Command-<key>
++{
++	ai_push(0x37, true, delay);
++	ai_tap(code, 80);
++	ai_push(0x37, false, 80);
++}
++
++static Uint32 ai_screen_hash(void)
++{
++	if (!guest_surface || !guest_surface->pixels) return 0;
++	const Uint8 *p = (const Uint8 *)guest_surface->pixels;
++	size_t n = (size_t)guest_surface->pitch * guest_surface->h;
++	Uint32 h = 2166136261u;
++	for (size_t i = 0; i < n; i += 97)
++		h = (h ^ p[i]) * 16777619u;
++	return h;
++}
++
++static bool ai_front_is(const char *want_norm)
++{
++	int len = ReadMacInt8(0x910);
++	if (len <= 0 || len > 31) return false;
++	char raw[32], cur[32];
++	for (int i = 0; i < len; i++) raw[i] = ReadMacInt8(0x911 + i);
++	normalize_app_name(raw, len, cur, 24);
++	size_t n = strlen(want_norm) < strlen(cur) ? strlen(want_norm) : strlen(cur);
++	return n >= 3 && strncmp(want_norm, cur, n) == 0;
++}
++
++static void autoinstall_tick(void)
++{
++	static int stage = -1;			// -1 init, 0 wait desktop, 1 typing, 2 wait installer, 3 driving, 4 done
++	static char path[256], app_norm[32];
++	static Uint32 t0 = 0, last_check = 0, still_since = 0, last_press = 0, hash = 0, stage_since = 0;
++	static int tries = 0;
++	static bool installer_seen = false;
++	Uint32 now = SDL_GetTicks();
++
++	if (stage == -1) {
++		const char *env = getenv("BASILISK_AUTOINSTALL");
++		if (!env || !*env) { stage = 4; return; }
++		strncpy(path, env, sizeof(path) - 1);
++		path[sizeof(path) - 1] = 0;
++		const char *app = strrchr(path, ':');
++		app = app ? app + 1 : path;
++		normalize_app_name(app, strlen(app), app_norm, 24);
++		stage = 0;
++		t0 = stage_since = now;
++	}
++	if (stage == 4) return;
++
++	// send queued key events
++	while (ai_head < ai_tail && now >= ai_queue[ai_head].at) {
++		if (ai_queue[ai_head].down) ADBKeyDown(ai_queue[ai_head].code);
++		else ADBKeyUp(ai_queue[ai_head].code);
++		ai_head++;
++	}
++	if (ai_head < ai_tail) return;
++	if (stage == 1) { stage = 2; stage_since = now; }
++
++	if (now - last_check < 500) return;
++	last_check = now;
++	Uint32 h = ai_screen_hash();
++	if (h != hash) { hash = h; still_since = now; }
++	Uint32 still = now - still_since;
++
++	switch (stage) {
++	case 0: {	// the Finder's desktop is up and settled (or a minute has passed)
++		bool finder = false;
++		{
++			int len = ReadMacInt8(0x910);
++			char raw[32];
++			if (len > 0 && len < 32) {
++				for (int i = 0; i < len; i++) raw[i] = ReadMacInt8(0x911 + i);
++				finder = (len == 6 && strncasecmp(raw, "Finder", 6) == 0);
++			}
++		}
++		if (ai_front_is(app_norm)) { stage = 3; stage_since = now; break; }
++		if ((finder && still > 6000) || now - t0 > 90000) {
++			// select the desktop, then open each item on the path in turn
++			ai_head = ai_tail = 0;
++			ai_clock = now;
++			ai_push(0x37, true, 200);			// Command-Shift-Up: the desktop
++			ai_push(0x38, true, 60);
++			ai_tap(0x3e, 80);
++			ai_push(0x38, false, 80);
++			ai_push(0x37, false, 60);
++			char item[256];
++			const char *p = path;
++			while (*p) {
++				const char *e = strchr(p, ':');
++				size_t len = e ? (size_t)(e - p) : strlen(p);
++				if (len >= sizeof(item)) len = sizeof(item) - 1;
++				memcpy(item, p, len);
++				item[len] = 0;
++				Uint32 gap = 1500;
++				for (size_t i = 0; i < len && i < 20; i++) {	// type-select the name
++					ai_tap(ai_keycode(item[i]), gap);
++					gap = 90;
++				}
++				ai_cmd(0x1f, 700);				// Command-O
++				ai_clock += 3500;				// let the window open
++				p = e ? e + 1 : p + len;
++			}
++			fprintf(stderr, "68k Mac install: opening %s\n", path);
++			stage = 1;
++		}
++		break;
++	}
++	case 2:		// wait for the installer to come up; try once more if it doesn't
++		if (ai_front_is(app_norm)) { stage = 3; stage_since = now; installer_seen = true; break; }
++		if (now - stage_since > 30000) {
++			if (++tries >= 2) {
++				fprintf(stderr, "68k Mac install: could not open the installer; open it yourself\n");
++				stage = 4;
++			} else {
++				stage = 0;
++				still_since = now - 6000;
++			}
++		}
++		break;
++	case 3:		// answer the installer's dialogs with their default button
++		if (ai_front_is(app_norm)) {
++			installer_seen = true;
++			if (still > 8000 && now - last_press > 8000) {
++				ADBKeyDown(0x24);
++				ADBKeyUp(0x24);
++				last_press = now;
++				still_since = now;
++				fprintf(stderr, "68k Mac install: Return\n");
++			}
++		} else if (installer_seen && now - stage_since > 5000) {
++			stage = 4;		// the installer quit; BASILISK_EXIT_APP shuts down
++		}
++		break;
++	}
++}
++
++static void handle_clean_shutdown(void)
++{
++	static bool installed = false;
++	if (!installed) {
++		signal(SIGUSR1, on_clean_shutdown_signal);
++		installed = true;
++	}
++	watch_exit_app();
++	autoinstall_tick();
++	if (quit_deadline && (Sint32)(SDL_GetTicks() - quit_deadline) >= 0) {
++		quit_full_screen = true;
++		emerg_quit = true;
++	}
++	if (clean_shutdown_request) {
++		clean_shutdown_request = 0;
++		veil_closing = true;
++		veil_set(true);
++		ADBKeyDown(0x7f);	// Power key
++		ADBKeyUp(0x7f);
++		clean_shutdown_stage = 1;
++		clean_shutdown_ticks = SDL_GetTicks();
++	} else if (clean_shutdown_stage == 1 && SDL_GetTicks() - clean_shutdown_ticks > 2000) {
++		ADBKeyDown(0x24);	// Return: confirm Shut Down
++		ADBKeyUp(0x24);
++		clean_shutdown_stage = 0;
++	}
++}
++#endif
++
+ static void handle_events(void)
+ {
++#ifndef _WIN32
++	handle_clean_shutdown();
++#endif
+ 	SDL_Event events[10];
+ 	const int n_max_events = sizeof(events) / sizeof(events[0]);
+ 	int n_events;
+@@ -2461,9 +2881,24 @@ static void handle_events(void)
+ 
+ 			// Window "close" widget clicked
+ 			case SDL_QUIT:
++#ifndef _WIN32
++				// Batocera: closing the window (Alt+F4, Hotkey+Start, ES ending
++				// the game) shuts Mac OS down, and quits anyway after 8 seconds
++				// if Mac OS doesn't (e.g. stuck at startup). A second close
++				// quits at once.
++				if (quit_deadline) {
++					quit_full_screen = true;
++					emerg_quit = true;
++				} else {
++					quit_deadline = SDL_GetTicks() + 8000;
++					if (!quit_deadline) quit_deadline = 1;
++					clean_shutdown_request = 1;
++				}
++#else
+ 				if (SDL_GetModState() & (KMOD_LALT | KMOD_RALT)) break;
+ 				ADBKeyDown(0x7f);	// Power key
+ 				ADBKeyUp(0x7f);
++#endif
+ 				break;
+ 			}
+ 		}
+diff --git a/BasiliskII/src/Unix/main_unix.cpp b/BasiliskII/src/Unix/main_unix.cpp
+index b0ee42f6..73df6e7b 100755
+--- a/BasiliskII/src/Unix/main_unix.cpp
++++ b/BasiliskII/src/Unix/main_unix.cpp
+@@ -967,9 +967,16 @@ int main(int argc, char **argv)
+  *  Quit emulator
+  */
+ 
++// Batocera: once Mac OS has shut down, quit even if closing a thread (sound,
++// network, video) hangs, so the player is always back in ES.
++static void batocera_quit_timeout(int) { _exit(0); }
++
+ void QuitEmulator(void)
+ {
+ 	D(bug("QuitEmulator\n"));
++	fprintf(stderr, "68k Mac: Mac OS has shut down, quitting\n");
++	signal(SIGALRM, batocera_quit_timeout);
++	alarm(6);
+ 
+ #if EMULATED_68K
+ 	// Exit 680x0 emulation
+diff --git a/BasiliskII/src/audio.cpp b/BasiliskII/src/audio.cpp
+index f3543fc7..3cd52c85 100644
+--- a/BasiliskII/src/audio.cpp
++++ b/BasiliskII/src/audio.cpp
+@@ -449,8 +449,10 @@ adat_error:	printf("FATAL: audio component data block initialization error\n");
+ 		// Sound component functions (not delegated)
+ 		case kSoundComponentInitOutputDeviceSelect:
+ 			D(bug(" InitOutputDevice\n"));
+-			if (!audio_open)
++			if (!audio_open) {
++				fprintf(stderr, "68k Mac sound: InitOutputDevice while the host audio is closed\n");
+ 				return noHardwareErr;
++			}
+ 			if (AudioStatus.mixer)
+ 				return noErr;
+ 
+@@ -490,11 +492,21 @@ adat_error:	printf("FATAL: audio component data block initialization error\n");
+ 			AudioStatus.num_sources--;
+ 			goto delegate;
+ 
+-		case kSoundComponentGetInfoSelect:
+-			return AudioGetInfo(ReadMacInt32(p), ReadMacInt32(p + 4), ReadMacInt32(p + 8));
++		case kSoundComponentGetInfoSelect: {
++			uint32 sel = ReadMacInt32(p + 4);
++			int32 err = AudioGetInfo(ReadMacInt32(p), sel, ReadMacInt32(p + 8));
++			if (err)	// Batocera: say which sound request failed
++				fprintf(stderr, "68k Mac sound: GetInfo '%c%c%c%c' -> %d\n", sel >> 24, (sel >> 16) & 0xff, (sel >> 8) & 0xff, sel & 0xff, (int)err);
++			return err;
++		}
+ 
+-		case kSoundComponentSetInfoSelect:
+-			return AudioSetInfo(ReadMacInt32(p), ReadMacInt32(p + 4), ReadMacInt32(p + 8));
++		case kSoundComponentSetInfoSelect: {
++			uint32 info = ReadMacInt32(p), sel = ReadMacInt32(p + 4);
++			int32 err = AudioSetInfo(info, sel, ReadMacInt32(p + 8));
++			if (err)
++				fprintf(stderr, "68k Mac sound: SetInfo '%c%c%c%c' %08x -> %d\n", sel >> 24, (sel >> 16) & 0xff, (sel >> 8) & 0xff, sel & 0xff, info, (int)err);
++			return err;
++		}
+ 
+ 		case kSoundComponentStartSourceSelect:
+ 			D(bug(" StartSource count %d\n", ReadMacInt16(p + 4)));

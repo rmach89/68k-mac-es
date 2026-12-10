@@ -1,0 +1,685 @@
+#!/bin/bash
+# Basilisk II launcher for Batocera (68k Macintosh add-on).
+#
+#   launcher <file>      a game in /userdata/roms/mac68k (.68k), or something
+#                        to install from /userdata/roms/mac68kinstall
+#   launcher --setup     install Mac OS (F1 > Applications > 68k Mac)
+#   launcher --desktop   the Mac OS desktop in a window (F1 > 68k Mac)
+#
+# Installing (68k Macintosh Install system), with as little to do as possible:
+#   - a ready-made game disk, or a CD whose game runs from the CD: nothing to
+#     boot. The game is added to 68k Macintosh and you are back in ES at once.
+#   - a CD with an installer: Mac OS boots and opens the installer by itself.
+#     Click through it (it installs on Macintosh HD); when the installer quits,
+#     Mac OS shuts down, you are back in ES, and the game is in 68k Macintosh.
+#   - floppy images (.image Disk Copy 4.2, .img, .dsk): a game disk is added
+#     like any ready-made disk; an installer floppy is mounted together with
+#     the other disks of the same set ("Game Disk 1", "Game Disk 2"...), so
+#     the installer finds each disk by itself without asking to swap.
+#   - an archive (.sit .hqx .sea .cpt, MacBinary .bin): it is copied onto
+#     Macintosh HD and Mac OS opens it at startup, so StuffIt Expander unpacks
+#     it there. Then Mac OS shuts down and the game is added; if the archive
+#     held an installer, that runs next the same way as a CD installer.
+# Playing (68k Macintosh): Mac OS boots, opens the game, and shuts down back
+# to ES when you quit the game.
+
+ADDON_DIR="/userdata/system/add-ons/basilisk"
+BIN="${ADDON_DIR}/BasiliskII"
+MACIMAGE="${ADDON_DIR}/macimage.py"
+BIOS_DIR="/userdata/bios/basilisk"
+ROMS_DIR="/userdata/roms/mac68k"
+INSTALL_DIR="/userdata/roms/mac68kinstall"
+SAVES_DIR="/userdata/saves/mac68k"
+GAMES_DIR="${SAVES_DIR}/games"
+SHARED_DIR="${SAVES_DIR}/shared"
+SYSTEM_DISK="${SAVES_DIR}/System.dsk"
+PREFS="${SAVES_DIR}/basilisk_prefs"
+XPRAM="${SAVES_DIR}/xpram"
+CONF="/userdata/system/batocera.conf"
+LOG="/userdata/system/logs/basilisk.log"
+
+mkdir -p "$(dirname "${LOG}")"
+exec > >(tee "${LOG}") 2>&1
+
+mkdir -p "${SAVES_DIR}" "${GAMES_DIR}" "${SHARED_DIR}" "${BIOS_DIR}" "${ROMS_DIR}" "${INSTALL_DIR}"
+
+mode="play"
+rom=""
+case "${1-}" in
+    --setup) mode="setup" ;;
+    --desktop) mode="desktop" ;;
+    "") echo "Usage: launcher <game> | --setup | --desktop"; exit 2 ;;
+    *) rom="$1"
+       case "${rom}" in "${INSTALL_DIR}"/*) mode="install" ;; esac ;;
+esac
+SYSTEM="mac68k"
+[ "${mode}" = "install" ] && SYSTEM="mac68kinstall"
+
+macimage() { python3 "${MACIMAGE}" "$@"; }
+
+notify() {
+    echo "$1"
+    curl -s -m 2 -X POST -d "$1" http://127.0.0.1:1234/notify >/dev/null 2>&1
+}
+
+fail() {
+    echo "ERROR: $1"
+    notify "68k Mac: $1"
+    exit 1
+}
+
+# ES is still waiting on this launch, so refresh its lists a little later
+# new_lines <old list> <new list>: lines of the new list not in the old one
+new_lines() { awk 'NR == FNR { seen[$0] = 1; next } $0 != "" && !($0 in seen)' <(printf '%s\n' "$1") <(printf '%s\n' "$2"); }
+
+reload_es() { (sleep 6; curl -s -m 10 http://127.0.0.1:1234/reloadgames >/dev/null 2>&1) & }
+
+# Setting lookup: generator env (BASILISK_<KEY>) > per-game > system > default.
+conf_get() {
+    local key="$1" default="$2" env_name value game
+    env_name="BASILISK_${key#basilisk_}"
+    env_name="${env_name^^}"
+    value="${!env_name}"
+    if [ -z "${value}" ] && [ -f "${CONF}" ]; then
+        if [ -n "${rom}" ]; then
+            game="$(basename "${rom}")"
+            value="$(awk -v p="${SYSTEM}[\"${game}\"].${key}=" 'index($0, p) == 1 { v = substr($0, length(p) + 1) } END { print v }' "${CONF}")"
+        fi
+        [ -n "${value}" ] || value="$(awk -v p="${SYSTEM}.${key}=" 'index($0, p) == 1 { v = substr($0, length(p) + 1) } END { print v }' "${CONF}")"
+    fi
+    [ -n "${value}" ] && [ "${value}" != "auto" ] || value="${default}"
+    echo "${value}"
+}
+
+bool() { [ "$1" = "1" ] || [ "$1" = "true" ] && echo true || echo false; }
+
+# The best 32-bit clean 68k ROM in the bios folder, whatever its name
+find_rom() { macimage find-rom "${BIOS_DIR}" 2>/dev/null; }
+
+# Mac OS install media in the bios folder: CD images, and floppy/disk images
+# (Disk Copy 4.2 .image files are converted to plain images first)
+FLOPPY_MAX=$((2 * 1024 * 1024))
+os_media() {
+    find "${BIOS_DIR}" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
+        -o -iname '*.image' -o -iname '*.dc42' -o -iname '*.dsk' -o -iname '*.dmg' \) ! -iname 'System.dsk' | sort
+}
+is_cd_image() {   # a CD (or anything bigger than a floppy), not a floppy/disk image
+    case "${1,,}" in *.iso|*.toast|*.cdr|*.cue|*.bin) return 0 ;; esac
+    [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt "${FLOPPY_MAX}" ] && [[ "${1,,}" != *.dsk ]]
+}
+# plain <image>: a Disk Copy 4.2 image as a plain image (converted once, kept
+# in <folder>/.converted), anything else as it is
+plain() {
+    local f="$1" out
+    if macimage is-dc42 "${f}"; then
+        mkdir -p "$(dirname "${f}")/.converted"
+        out="$(dirname "${f}")/.converted/$(basename "${f%.*}").img"
+        [ -f "${out}" ] || macimage undc42 "${f}" "${out}" >/dev/null || { echo "${f}"; return; }
+        echo "${out}"
+    else
+        echo "${f}"
+    fi
+}
+# set_key <file>: the name of a disk set without its disk number, so
+# "Myst Disk 1.image" and "Myst Disk 2.image" both give "myst"
+set_key() {
+    local n="${1##*/}"
+    n="${n%.*}"
+    n="${n,,}"
+    n="$(printf '%s' "${n}" | sed -E 's/[[:space:]_-]*(\(|\[)?(disk|disc|dsk|floppy)?[[:space:]_#-]*[0-9]+[[:space:]]*(of[[:space:]]*[0-9]+)?(\)|\])?[[:space:]]*$//')"
+    printf '%s' "${n}" | tr -cd 'a-z0-9'
+}
+
+safe_name() { printf '%s' "$1" | sed 's/[:\/]/ /g; s/[[:space:]]*([^)]*)//g; s/[[:space:]]*\[[^]]*\]//g; s/^[[:space:]]*//; s/[[:space:]]*$//' | cut -c1-40; }
+
+[ -x "${BIN}" ] || fail "Basilisk II is not installed (${BIN} missing)."
+
+disks=()          # extra hard disks ("*path" = read-only)
+cdroms=()         # CD images
+extra_prefs=()    # other prefs lines from a .68k file
+autostart=""      # "Volume:Folder:Program" Mac OS opens at startup
+autostart_image=""
+exit_app=""       # program whose quitting shuts Mac OS down
+cd_boot=false
+session=""        # "install" or "archive" while installing
+game_name=""
+src=""
+
+write_sheep() {        # write_sheep <name>: the game's entry in 68k Macintosh
+    local sheep="${ROMS_DIR}/$1.68k" line
+    {
+        echo "# $1: made by the 68k Mac add-on. Picking it in ES boots Mac OS and"
+        echo "# opens the program on the autostart line (Volume:Folder:Program)."
+        for line in "${disks[@]}"; do echo "disk ${line}"; done
+        for line in "${cdroms[@]}"; do echo "cdrom ${line}"; done
+        [ -n "${autostart}" ] && echo "autostart ${autostart}"
+    } > "${sheep}"
+    echo "Made ${sheep}"
+    # Box art and details in the background, from every source in turn (Mac
+    # art first; see the scrape script). Detached (setsid) so it keeps going
+    # after the launcher returns to ES; ES reloads its lists when it is done.
+    setsid bash -c 'echo "== $(date): scraping $1"; "$2/scrape" "$1"' _ "$(basename "${sheep}")" "${ADDON_DIR}" \
+        </dev/null >> /userdata/system/logs/basilisk-scrape.log 2>&1 &
+}
+
+finish_added() {       # the game is in 68k Macintosh: say so and return to ES
+    notify "${game_name} is ready in 68k Macintosh."
+    reload_es
+    exit 0
+}
+
+# A game deleted in ES: remove its own disk (see the cleanup script)
+"${ADDON_DIR}/cleanup" 2>/dev/null
+
+# Mac OS not set up yet? Set it up now from the CD image in the bios folder,
+# whatever was picked (fullscreen when started from ES).
+setup_fullscreen=false
+if [ "${mode}" != "setup" ]; then
+    if ! macimage has-system "${SYSTEM_DISK}" >/dev/null 2>&1; then
+        if [ -n "$(os_media | head -n1)" ]; then
+            [ "${mode}" = "desktop" ] || setup_fullscreen=true
+            [ "${mode}" = "install" ] && notify "Mac OS comes first: installing it now. Pick the game again afterwards."
+            notify "Setting up Mac OS from your CD image."
+            mode="setup"
+            rom=""
+            SYSTEM="mac68k"
+        fi
+    fi
+fi
+
+case "${mode}" in
+setup)
+    setup_out="$("${ADDON_DIR}/setup" --quiet 2>&1)" || fail "$(echo "${setup_out}" | tail -n1 | sed 's/^ERROR: //')"
+    [ -n "${setup_out}" ] && echo "${setup_out}"
+    # The install media: CDs in the CD drive, floppies (the whole set at once,
+    # so the installer never asks to swap) as read-only disks, the disk with
+    # a System Folder first so the Mac starts up from it
+    boot_floppies=() other_floppies=()
+    while IFS= read -r m; do
+        if is_cd_image "${m}"; then
+            cdroms+=("${m}")
+        else
+            m="$(plain "${m}")"
+            case "$(macimage kind "${m}" 2>/dev/null)" in hfs|hfsplus) ;; *) continue ;; esac
+            if macimage has-system "${m}" >/dev/null 2>&1; then boot_floppies+=("*${m}"); else other_floppies+=("*${m}"); fi
+        fi
+    done < <(os_media | grep -v -i '\.dmg$')
+    disks=("${boot_floppies[@]}" "${other_floppies[@]}")
+    if [ $(( ${#cdroms[@]} + ${#disks[@]} )) -gt 0 ] && ! macimage has-system "${SYSTEM_DISK}"; then
+        [ "${#cdroms[@]}" -gt 0 ] && [ "${#boot_floppies[@]}" -eq 0 ] && cd_boot=true
+        # Install Mac OS by itself: Basilisk II opens the installer on the CD and
+        # answers its dialogs; Mac OS shuts down when the installer quits
+        if [ "$(conf_get basilisk_auto_install 1)" = "1" ]; then
+            for cd in "${cdroms[@]}" "${disks[@]#\*}"; do
+                installer="$(macimage apps "${cd}" --installers 2>/dev/null | grep -i -m1 -E ':(mac os|system [0-9.]+) install[^:]*$')"
+                [ -n "${installer}" ] || installer="$(macimage apps "${cd}" --installers 2>/dev/null | head -n1)"
+                [ -n "${installer}" ] && break
+            done
+            if [ -n "${installer}" ]; then
+                export BASILISK_AUTOINSTALL="${installer}"
+                exit_app="${installer##*:}"
+                notify "Installing Mac OS by itself (about 10-20 minutes). Leave the controller alone; it returns to ES when done."
+            fi
+        fi
+    fi
+    ;;
+desktop) ;;
+play)
+    rom_dir="$(dirname "${rom}")"
+    while IFS= read -r line || [ -n "${line}" ]; do
+        line="${line%$'\r'}"
+        key="${line%%[[:space:]]*}"
+        value="${line#"${key}"}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        case "${key}" in
+            ""|\#*|\;*) continue ;;
+            disk|cdrom|floppy|extfs)
+                ro=""                           # "*path": read-only disk
+                [ "${value:0:1}" = "*" ] && { ro="*"; value="${value:1}"; }
+                [ "${value:0:1}" = "/" ] || value="${rom_dir}/${value}"
+                value="${ro}${value}"
+                case "${key}" in
+                    disk) disks+=("${value}") ;;
+                    cdrom) cdroms+=("${value}") ;;
+                    *) extra_prefs+=("${key} ${value}") ;;
+                esac
+                ;;
+            autostart) autostart="${value}" ;;
+            mobygames|launchbox) ;;             # used by the scrapers
+            *) extra_prefs+=("${key} ${value}") ;;
+        esac
+    done < "${rom}"
+    if [ -n "${autostart}" ] && [ "$(conf_get basilisk_exit_on_quit 1)" = "1" ]; then
+        exit_app="${autostart##*:}"
+    fi
+    # A game's own disk (copied from a read-only image) must be writable:
+    # games open their files for writing, and fail on a locked disk
+    for d in "${disks[@]}"; do
+        case "${d}" in "${GAMES_DIR}"/*) macimage unlock "${d}" >/dev/null 2>&1 ;; esac
+    done
+    ;;
+install)
+    game_name="$(safe_name "$(basename "${rom%.*}")")"
+    # "Lemmings Disk 1" -> "Lemmings": a set's name without the disk number
+    base_name="$(printf '%s' "${game_name}" | sed -E 's/[[:space:]_-]*[[(]?(disk|disc|floppy)[[:space:]_#-]*[0-9]+([[:space:]]*of[[:space:]]*[0-9]+)?[])]?[[:space:]]*$//I')"
+    [ -n "${base_name}" ] && game_name="${base_name}"
+    [ -n "${game_name}" ] || game_name="Game"
+    src="${rom}"
+    lower="${rom,,}"
+    if [[ "${lower}" == *.dmg ]] && [ "$(macimage kind "${rom}")" = "udif" ]; then
+        mkdir -p "${INSTALL_DIR}/.converted"
+        src="${INSTALL_DIR}/.converted/$(basename "${rom%.*}").toast"
+        if [ ! -f "${src}" ]; then
+            notify "Converting $(basename "${rom}")..."
+            if ! conv_err="$(macimage convert "${rom}" "${src}" 2>&1)"; then
+                rm -f "${src}" "${src}.part"
+                fail "Could not convert $(basename "${rom}"): $(echo "${conv_err}" | tail -n1 | sed 's/^ERROR: //')"
+            fi
+        fi
+    fi
+
+    # A Disk Copy 4.2 floppy image (.image): a plain image first
+    if [ "${src}" = "${rom}" ] && macimage is-dc42 "${rom}"; then
+        src="$(plain "${rom}")"
+        lower="${src,,}"
+        echo "${rom}: Disk Copy 4.2 image, converted to ${src}"
+    fi
+
+    # A disk image that came as BinHex or MacBinary (or a Disk Copy image
+    # passed on from an archive): make it a plain image first
+    if [[ "${lower}" =~ \.(hqx|bin)$ ]] && [ -z "${BASILISK_CHAIN_INSTALLER:-}" ]; then
+        mkdir -p "${INSTALL_DIR}/.converted"
+        unpacked="${INSTALL_DIR}/.converted/${game_name}.img"
+        if what="$(macimage unpack-image "${rom}" "${unpacked}" 2>/dev/null)"; then
+            echo "${rom}: ${what}"
+            src="${unpacked}"
+            lower="${unpacked,,}"
+        else
+            rm -f "${unpacked}"
+        fi
+    fi
+
+    if [ -n "${BASILISK_CHAIN_INSTALLER:-}" ]; then
+        kind="unpackedinstaller"
+    elif [ "${src}" = "${rom}" ] && { [[ "${lower}" =~ \.(sit|hqx|sea|cpt)$ ]] || { [[ "${lower}" == *.bin ]] && macimage is-macbinary "${rom}"; }; }; then
+        kind="archive"
+    elif [[ "${lower}" =~ \.(cue|bin)$ ]]; then
+        kind="plaincd"
+    else
+        case "$(macimage kind "${src}")" in
+            hfs|hfsplus)
+                game_app="$(macimage apps "${src}" --games | head -n1)"
+                installer_app="$(macimage apps "${src}" --installers | head -n1)"
+                if [ -n "${game_app}" ] && [ -z "${installer_app}" ] && ! is_cd_image "${src}"; then
+                    kind="disk"                     # a game floppy or ready-made disk
+                elif [[ "${lower}" =~ \.(dsk|hfv|hda)$ ]] && [ -z "${installer_app}" ]; then
+                    kind="disk"
+                elif [ -n "${installer_app}" ]; then
+                    kind="installer"
+                elif [ -n "${game_app}" ]; then
+                    kind="runscd"
+                else
+                    kind="plaincd"
+                fi
+                ;;
+            *) kind="plaincd" ;;
+        esac
+    fi
+    echo "${rom}: ${kind}"
+
+    case "${kind}" in
+        disk)
+            # A ready-made game disk: copy it to the saves (games write to it)
+            game_disk="${GAMES_DIR}/${game_name}.dsk"
+            [ -e "${game_disk}" ] && game_disk="${GAMES_DIR}/${game_name} $(date +%s).dsk"
+            cp --sparse=always "${src}" "${game_disk}" || fail "Could not copy ${rom} to ${GAMES_DIR}."
+            macimage unlock "${game_disk}" >/dev/null 2>&1
+            disks=("${game_disk}")
+            autostart="$(macimage apps "${game_disk}" --games | head -n1)"
+            write_sheep "${game_name}"
+            finish_added
+            ;;
+        runscd)
+            # The game runs from its CD: nothing to install
+            cdroms=("${src}")
+            autostart="${game_app}"
+            write_sheep "${game_name}"
+            finish_added
+            ;;
+        installer)
+            session="install"
+            if is_cd_image "${src}"; then
+                cdroms=("${src}")
+            else
+                # an installer floppy: mount the whole set, read-only
+                disks=("*${src}")
+                key="$(set_key "${rom}")"
+                if [ -n "${key}" ]; then
+                    while IFS= read -r other; do
+                        [ "${other}" = "${rom}" ] && continue
+                        [ "$(set_key "${other}")" = "${key}" ] || continue
+                        is_cd_image "${other}" && continue
+                        other="$(plain "${other}")"
+                        disks+=("*${other}")
+                        echo "Same disk set: ${other}"
+                    done < <(find "${INSTALL_DIR}" -maxdepth 1 -type f | sort)
+                fi
+            fi
+            autostart="${installer_app}"
+            autostart_image="${src}"
+            [ "$(conf_get basilisk_exit_on_quit 1)" = "1" ] && exit_app="${installer_app##*:}"
+            notify "Installing ${game_name}: click through the installer. It installs on Macintosh HD."
+            ;;
+        plaincd)
+            session="install"
+            if is_cd_image "${src}"; then cdroms=("${src}"); else disks=("*${src}"); fi
+            [ "$(conf_get basilisk_cdboot 0)" = "1" ] && cd_boot=true
+            notify "Install ${game_name} on Macintosh HD, then choose Special > Shut Down."
+            ;;
+        archive)
+            # Copy the archive onto Macintosh HD and have Mac OS open it at
+            # startup: StuffIt Expander (on Mac OS 7.6-8.1 CDs) unpacks it next to it
+            # and quits, Mac OS shuts down, and the new game is added. A
+            # self-extracting archive (.sea) runs by itself the same way.
+            session="archive"
+            expander="$(macimage apps "${SYSTEM_DISK}" 2>/dev/null | grep -i -m1 ':stuffit expander[^:]*$')"
+            if added="$(macimage add-file "${SYSTEM_DISK}" "${rom}")" && [ -n "${added}" ]; then
+                echo "Archive copied to ${added}"
+                archive_path="${added%%$'\t'*}"
+                archive_type="${added##*$'\t'}"
+                autostart="${archive_path}"
+                autostart_image="${SYSTEM_DISK}"
+                if [ "${archive_type}" = "APPL" ]; then
+                    exit_app="${archive_path##*:}"
+                    notify "Unpacking ${game_name}: if it asks where to put it, pick Macintosh HD."
+                elif [ -n "${expander}" ]; then
+                    exit_app="${expander##*:}"
+                    notify "Unpacking ${game_name} onto Macintosh HD..."
+                else
+                    notify "${game_name} is on Macintosh HD, but StuffIt Expander isn't: unpack it with another program, then Special > Shut Down."
+                fi
+                [ "$(conf_get basilisk_exit_on_quit 1)" = "1" ] || exit_app=""
+            else
+                archive_path=""
+                cp -f "${rom}" "${SHARED_DIR}/$(basename "${rom}")"
+                notify "${game_name} is on the Unix disk: unpack it onto Macintosh HD, then Special > Shut Down."
+            fi
+            ;;
+        unpackedinstaller)
+            # The archive held an installer: run it now (see the end of this script)
+            session="install"
+            autostart="${BASILISK_CHAIN_INSTALLER}"
+            autostart_image="${SYSTEM_DISK}"
+            [ "$(conf_get basilisk_exit_on_quit 1)" = "1" ] && exit_app="${autostart##*:}"
+            unset BASILISK_CHAIN_INSTALLER
+            notify "Installing ${game_name}: click through the installer. It installs on Macintosh HD."
+            ;;
+    esac
+    ;;
+esac
+
+mac_rom="$(find_rom)"
+if [ -z "${mac_rom}" ]; then
+    # say what is wrong with the ROM-sized files there are, if any
+    why=""
+    while IFS= read -r f; do
+        why="$(macimage check-rom "${f}" 2>&1 >/dev/null | sed 's/^ERROR: //')"
+        [ -n "${why}" ] && break
+    done < <(find "${BIOS_DIR}" -maxdepth 1 -type f \( -size 512k -o -size 1024k \))
+    fail "${why:-No 68k Mac ROM in ${BIOS_DIR}. Put a ROM file from your own Quadra 650 (or another 32-bit clean 68k Mac, e.g. IIci or Quadra 700/900) there, any name.}"
+fi
+rom_info="$(macimage check-rom "${mac_rom}" 2>/dev/null)"
+echo "ROM: ${mac_rom} ($(head -n1 <<< "${rom_info}"))"
+[ -f "${SYSTEM_DISK}" ] || fail "Mac OS is not set up yet. Put your Mac OS install CD image (System 7.5.3 to Mac OS 8.1) in ${BIOS_DIR} and run F1 > Applications > 68k Mac."
+
+# The programs on Macintosh HD before installing, to spot the new game after
+before=""
+before_installers=""
+before_images=""
+if [ -n "${session}" ]; then
+    before="$(macimage apps "${SYSTEM_DISK}" --games 2>/dev/null)"
+    before_installers="$(macimage apps "${SYSTEM_DISK}" --installers 2>/dev/null)"
+    before_images="$(macimage images "${SYSTEM_DISK}" 2>/dev/null)"
+fi
+
+# What Mac OS opens at startup: the game or installer, or nothing (desktop)
+if [ "${cd_boot}" != "true" ] && macimage has-system "${SYSTEM_DISK}"; then
+    # Make sure the Mac can start up from it: a blessed System Folder and boot
+    # blocks (a disk made or copied by other tools may lack them, and then the
+    # Mac shows a floppy with a question mark).
+    if ! macimage boot-check "${SYSTEM_DISK}" >/dev/null 2>&1; then
+        echo "Repairing the startup disk:"
+        if ! macimage fix-boot "${SYSTEM_DISK}"; then
+            notify "Mac OS may not start from System.dsk: $(macimage boot-check "${SYSTEM_DISK}" 2>&1 | grep -m1 PROBLEM | sed 's/PROBLEM: //')"
+        fi
+    fi
+    if [ -n "${autostart}" ] && [ -z "${autostart_image}" ]; then
+        volume="${autostart%%:*}"
+        for image in "${SYSTEM_DISK}" "${disks[@]#\*}" "${cdroms[@]}"; do
+            if [ "$(macimage volname "${image}" 2>/dev/null)" = "${volume}" ]; then
+                autostart_image="${image}"
+                break
+            fi
+        done
+        [ -n "${autostart_image}" ] || echo "WARNING: no disk is called \"${volume}\"; booting to the desktop."
+    fi
+    if [ -n "${autostart_image}" ]; then
+        macimage autostart "${SYSTEM_DISK}" "${autostart_image}" "${autostart}" || { echo "WARNING: could not set the program to open."; exit_app=""; }
+    else
+        # nothing to open: remove the startup item (an alias to the Finder makes
+        # Mac OS say "This file is used by the system software")
+        macimage autostart-remove "${SYSTEM_DISK}" || echo "WARNING: could not remove the startup item."
+        exit_app=""
+    fi
+fi
+
+# Screen: fullscreen at the Mac resolution (scaled, aspect kept); the setup
+# and desktop apps run in a window.
+resolution="$(conf_get basilisk_resolution 640x480)"
+if [ "${resolution}" = "native" ]; then
+    resolution="${BASILISK_SCREEN:-$(batocera-resolution currentResolution 2>/dev/null)}"
+    [[ "${resolution}" =~ ^[0-9]+x[0-9]+$ ]] || resolution="640x480"
+fi
+case "${mode}" in
+    setup|desktop) screen="win/1024/768"
+                   [ "${setup_fullscreen}" = "true" ] && screen="dga/${resolution%x*}/${resolution#*x}" ;;
+    *) screen="dga/${resolution%x*}/${resolution#*x}" ;;
+esac
+
+# Most 68k games want 256 colors; Mac OS can still switch (Monitors)
+depth="$(conf_get basilisk_colors 8)"
+[[ "${depth}" =~ ^(1|2|4|8|15|16|24|32)$ ]] || depth=8
+
+ram_mb="$(conf_get basilisk_ram 128)"
+[[ "${ram_mb}" =~ ^[0-9]+$ ]] || ram_mb=128
+sound_buffer="$(conf_get basilisk_sound_buffer 0)"
+[[ "${sound_buffer}" =~ ^[0-2]$ ]] || sound_buffer=0
+
+# Which Mac to be: a Quadra 900 (68040) with a 1 MB ROM, a IIci (68030) with
+# a 512 KB one; ES can force either
+model="$(conf_get basilisk_model auto)"
+if [ "${model}" = "auto" ]; then
+    if [ "$(sed -n 2p <<< "${rom_info}")" = "512k" ]; then model="iici"; else model="quadra"; fi
+fi
+case "${model}" in
+    iici) modelid=5; cpu=3 ;;
+    *)    modelid=14; cpu=4 ;;
+esac
+
+{
+    echo "rom ${mac_rom}"
+    echo "disk ${SYSTEM_DISK}"
+    for d in "${disks[@]}"; do echo "disk ${d}"; done
+    for c in "${cdroms[@]}"; do echo "cdrom ${c}"; done
+    echo "extfs ${SHARED_DIR}"
+    echo "xpram ${XPRAM}"
+    echo "screen ${screen}"
+    echo "displaycolordepth ${depth}"
+    echo "ramsize $((ram_mb * 1024 * 1024))"
+    echo "modelid ${modelid}"
+    echo "cpu ${cpu}"
+    echo "fpu true"
+    jit="$(bool "$(conf_get basilisk_jit 1)")"
+    echo "jit ${jit}"
+    echo "jitfpu ${jit}"
+    echo "jitcachesize 8192"
+    echo "jitlazyflush true"
+    echo "jitinline true"
+    echo "nosound $([ "$(conf_get basilisk_sound 1)" = "1" ] && echo false || echo true)"
+    echo "sound_buffer ${sound_buffer}"
+    echo "idlewait $(bool "$(conf_get basilisk_idlewait 1)")"
+    echo "scale_integer $(bool "$(conf_get basilisk_integer_scale 0)")"
+    echo "scale_nearest $(bool "$(conf_get basilisk_integer_scale 0)")"
+    echo "frameskip 0"
+    echo "nogui true"
+    echo "ether slirp"
+    echo "keycodes false"
+    echo "nocdrom false"
+    echo "bootdrive 0"
+    for p in "${extra_prefs[@]}"; do echo "${p}"; done
+    if [ "${cd_boot}" = "true" ]; then echo "bootdriver -62"; else echo "bootdriver 0"; fi
+} > "${PREFS}"
+
+echo "Basilisk II prefs:"
+cat "${PREFS}"
+echo "exit when \"${exit_app}\" quits"
+echo "----"
+
+# Display: ES sets it; F1 apps inherit it.
+if [ -z "${DISPLAY}" ] && [ -z "${WAYLAND_DISPLAY}" ] && [ -d /tmp/.X11-unix ]; then
+    export DISPLAY=":$(ls /tmp/.X11-unix | head -n1 | tr -dc 0-9)"
+fi
+# Sound server: Batocera runs PipeWire with a PulseAudio socket, usually in
+# /var/run. Point SDL at the one that exists, whatever ES or F1 passed on.
+for dir in "${XDG_RUNTIME_DIR}" /var/run /run "/run/user/$(id -u)" /run/user/*; do
+    [ -n "${dir}" ] || continue
+    if [ -S "${dir}/pulse/native" ] || [ -S "${dir}/pipewire-0" ]; then
+        export XDG_RUNTIME_DIR="${dir}"
+        break
+    fi
+done
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/var/run}"
+if [ -z "${PULSE_SERVER}" ] && [ -S "${XDG_RUNTIME_DIR}/pulse/native" ]; then
+    export PULSE_SERVER="unix:${XDG_RUNTIME_DIR}/pulse/native"
+fi
+
+# Audio: PulseAudio (PipeWire's Pulse layer on Batocera 44) is the steadiest
+# for SDL here; SDL takes the first of the list that works.
+audio_driver="$(conf_get basilisk_audio_driver auto)"
+if [ "${audio_driver}" = "auto" ]; then
+    # Let SDL pick its best working driver itself, as other Batocera apps do
+    # (a forced driver list fails outright on some SDL builds)
+    unset SDL_AUDIODRIVER
+else
+    export SDL_AUDIODRIVER="${audio_driver}"
+fi
+
+echo "Sound: SDL_AUDIODRIVER=${SDL_AUDIODRIVER:-SDL default} PULSE_SERVER=${PULSE_SERVER:-none} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}"
+export BASILISK_EXIT_APP="${exit_app}"
+
+# Game mode: playing a game shows its box art while Mac OS starts and shuts
+# down, and only the game itself in between (Basilisk II hides the rest)
+unset BASILISK_VEIL BASILISK_SPLASH BASILISK_BOOT_MS BASILISK_BOOT_TIME_FILE
+if [ "${mode}" = "play" ] && [ -n "${exit_app}" ] && [ "$(conf_get basilisk_game_mode 1)" = "1" ]; then
+    export BASILISK_VEIL=1
+    # the loading bar fills over the time this game took to start last time
+    boot_file="${SAVES_DIR}/.boot-ms-$(basename "${rom}" | tr -c 'A-Za-z0-9._-' '_')"
+    export BASILISK_BOOT_TIME_FILE="${boot_file}"
+    BASILISK_BOOT_MS="$(head -c 12 "${boot_file}" 2>/dev/null | tr -cd 0-9)"
+    export BASILISK_BOOT_MS
+    splash="/tmp/basilisk-splash.bmp"
+    if BASILISK_ROMS="${ROMS_DIR}" python3 - "$(basename "${rom}")" "${splash}" <<'PY' 2>/dev/null
+import os, sys
+sys.path.insert(0, "/userdata/system/add-ons/basilisk")
+import mobygames as mg
+from PIL import Image
+node = mg.entry_for(mg.load_gamelist(), sys.argv[1], create=False)
+path = None
+if node is not None:
+    for tag in ("boxart", "image", "thumbnail"):
+        rel = (node.findtext(tag) or "").strip()
+        if rel:
+            path = os.path.join(mg.ROMS, rel[2:] if rel.startswith("./") else rel)
+            if os.path.exists(path):
+                break
+            path = None
+if not path:
+    sys.exit(1)
+img = Image.open(path).convert("RGBA")
+img.thumbnail((900, 900))
+bg = Image.new("RGB", img.size, (0, 0, 0))
+bg.paste(img, (0, 0), img)
+bg.save(sys.argv[2], "BMP")
+PY
+    then
+        export BASILISK_SPLASH="${splash}"
+    fi
+fi
+command -v unclutter-remote >/dev/null 2>&1 && unclutter-remote -s
+
+cd "${ADDON_DIR}" || exit 1
+# Line-buffered so Basilisk II's messages (sound errors, say) reach the log
+unbuffer=()
+command -v stdbuf >/dev/null 2>&1 && unbuffer=(stdbuf -oL -eL)
+"${unbuffer[@]}" "${BIN}" --config "${PREFS}" 2>&1 | tee "${SAVES_DIR}/.last-run.log"
+status=${PIPESTATUS[0]}
+
+# Basilisk II refused the ROM after all: say so on screen, not just in the log
+if grep -qi "Unsupported ROM type\|Cannot open ROM\|ROM file size" "${SAVES_DIR}/.last-run.log" 2>/dev/null; then
+    notify "68k Mac: Basilisk II can't use $(basename "${mac_rom}"). A Quadra 650 ROM (1 MB) works best; put it in ${BIOS_DIR}."
+fi
+
+command -v unclutter-remote >/dev/null 2>&1 && unclutter-remote -h
+
+# After installing: the new program on Macintosh HD is the game
+if [ -n "${session}" ]; then
+    rm -f "${SHARED_DIR}/$(basename "${rom}")" 2>/dev/null
+    # The unpacked archive is no longer needed on Macintosh HD
+    [ -n "${archive_path:-}" ] && macimage remove-file "${SYSTEM_DISK}" "${archive_path}" 2>/dev/null
+    after="$(macimage apps "${SYSTEM_DISK}" --games 2>/dev/null)"
+    # An archive that held a disk image (.img): Mac OS can't mount it here, so
+    # take it off Macintosh HD and add the game from it like a game CD/disk
+    if [ "${session}" = "archive" ] && [ -z "$(new_lines "${before}" "${after}")" ]; then
+        new_image="$(new_lines "${before_images}" "$(macimage images "${SYSTEM_DISK}" 2>/dev/null)" | head -n1)"
+        if [ -n "${new_image}" ]; then
+            mkdir -p "${INSTALL_DIR}/.converted"
+            converted="${INSTALL_DIR}/.converted/${game_name}.img"
+            if what="$(macimage extract-image "${SYSTEM_DISK}" "${new_image}" "${converted}")"; then
+                echo "Took ${new_image} (${what}) off Macintosh HD"
+                macimage remove-file "${SYSTEM_DISK}" "${new_image}" 2>/dev/null
+                exec "$0" "${converted}"
+            else
+                notify "${game_name}: the disk image in the archive couldn't be read ($(macimage extract-image "${SYSTEM_DISK}" "${new_image}" /dev/null 2>&1 | tail -n1))."
+            fi
+        fi
+    fi
+    # An archive that held an installer: run the installer next
+    if [ "${session}" = "archive" ]; then
+        all_after="$(macimage apps "${SYSTEM_DISK}" --installers 2>/dev/null)"
+        new_installer="$(new_lines "${before_installers}" "${all_after}" | head -n1)"
+        if [ -n "${new_installer}" ] && [ -z "$(new_lines "${before}" "${after}")" ]; then
+            BASILISK_CHAIN_INSTALLER="${new_installer}" exec "$0" "${rom}"
+        fi
+    fi
+    new_apps="$(new_lines "${before}" "${after}")"
+    if [ -n "${new_apps}" ]; then
+        # several new programs: prefer one named like the game, then the biggest
+        want="$(printf '%s' "${game_name}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-6)"
+        autostart=""
+        while IFS= read -r a; do
+            n="$(printf '%s' "${a##*:}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9')"
+            if [ -n "${want}" ] && [[ "${n}" == *"${want}"* ]]; then autostart="${a}"; break; fi
+        done <<< "${new_apps}"
+        [ -n "${autostart}" ] || autostart="$(head -n1 <<< "${new_apps}")"
+        disks=()
+        [ "${session}" = "install" ] || cdroms=()
+        write_sheep "${game_name}"
+        notify "${game_name} is installed and ready in 68k Macintosh."
+        reload_es
+    else
+        echo "No new game found on Macintosh HD; ${game_name} stays in 68k Macintosh Install."
+        notify "No new game appeared on Macintosh HD, so ${game_name} wasn't added. It is still in 68k Macintosh Install to try again."
+    fi
+fi
+
+exit ${status}

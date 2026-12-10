@@ -1,0 +1,120 @@
+#!/bin/bash
+# Basilisk II setup: prepares Mac OS (System 7.5.3 to Mac OS 8.1) from the
+# user's own install media.
+#
+#   setup [PATH|URL]   use this Mac OS install CD image or floppy image
+#                      (.iso .toast .cdr .img .dmg .image .dsk), a file on
+#                      this machine or a link to the user's own copy
+#   setup              look for them in /userdata/bios/basilisk
+#   setup --quiet      the same, with less output (used by launcher --setup)
+#
+# It copies or downloads the image into /userdata/bios/basilisk, converts a
+# .dmg to a plain image, checks the 68k Mac ROM there, and creates a
+# formatted 2 GB hard disk (/userdata/saves/mac68k/System.dsk, "Macintosh HD")
+# for Mac OS to be installed on. Then F1 > Applications > 68k Mac boots the
+# install media. Nothing is downloaded unless you give a link.
+
+ADDON_DIR="/userdata/system/add-ons/basilisk"
+BIOS_DIR="/userdata/bios/basilisk"
+MACIMAGE="${ADDON_DIR}/macimage.py"
+SAVES_DIR="/userdata/saves/mac68k"
+SYSTEM_DISK="${SAVES_DIR}/System.dsk"
+
+quiet=false
+source=""
+for arg in "$@"; do
+    case "${arg}" in
+        --quiet) quiet=true ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        *) source="${arg}" ;;
+    esac
+done
+
+say() { [ "${quiet}" = "true" ] || echo "$*"; }
+fail() { echo "ERROR: $*" >&2; exit 1; }
+macimage() { python3 "${MACIMAGE}" "$@"; }
+
+mkdir -p "${BIOS_DIR}"
+
+os_media() {
+    find "${BIOS_DIR}" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
+        -o -iname '*.image' -o -iname '*.dc42' -o -iname '*.dsk' -o -iname '*.dmg' \) ! -iname 'System.dsk' | sort
+}
+
+# 1. Bring the image the user pointed to into the bios folder
+if [ -n "${source}" ]; then
+    case "${source}" in
+        http://*|https://*|ftp://*)
+            name="$(basename "${source%%\?*}")"
+            name="$(printf '%s' "${name}" | sed 's/%20/ /g')"
+            [ -n "${name}" ] && [ "${name}" != "/" ] || name="MacOS.iso"
+            target="${BIOS_DIR}/${name}"
+            say "Downloading ${source}..."
+            wget -q --show-progress -O "${target}.part" "${source}" || { rm -f "${target}.part"; fail "Download failed."; }
+            mv -f "${target}.part" "${target}"
+            ;;
+        *)
+            [ -f "${source}" ] || fail "File not found: ${source}"
+            target="${BIOS_DIR}/$(basename "${source}")"
+            if [ "$(readlink -f "${source}")" != "$(readlink -f "${target}")" ]; then
+                say "Copying $(basename "${source}") to ${BIOS_DIR}..."
+                cp -f "${source}" "${target}.part" && mv -f "${target}.part" "${target}" || fail "Copy failed."
+            fi
+            ;;
+    esac
+fi
+
+# 2. Convert .dmg images to plain images Basilisk II can read
+while IFS= read -r image; do
+    [[ "${image,,}" == *.dmg ]] || continue
+    [ "$(macimage kind "${image}")" = "udif" ] || continue
+    converted="${image%.*}.toast"
+    if [ ! -f "${converted}" ]; then
+        say "Converting $(basename "${image}") to $(basename "${converted}")..."
+        macimage convert "${image}" "${converted}" || fail "Could not convert $(basename "${image}")."
+    fi
+done < <(os_media)
+
+# 3. The 68k Mac ROM (the user's own; any name)
+rom="$(macimage find-rom "${BIOS_DIR}" 2>/dev/null)"
+if [ -n "${rom}" ]; then
+    say "Mac ROM: $(basename "${rom}") ($(macimage check-rom "${rom}" 2>/dev/null | head -n1))."
+else
+    why=""
+    while IFS= read -r f; do
+        why="$(macimage check-rom "${f}" 2>&1 >/dev/null | sed 's/^ERROR: //')"
+        [ -n "${why}" ] && break
+    done < <(find "${BIOS_DIR}" -maxdepth 1 -type f \( -size 512k -o -size 1024k \))
+    fail "${why:-No 68k Mac ROM in ${BIOS_DIR}. Put a ROM file from your own Quadra 650 (best), Quadra 610/800/700/900 or IIci there, any name.}"
+fi
+
+# 4. A formatted Mac hard disk to install Mac OS on (kept with the saves)
+mkdir -p "${SAVES_DIR}"
+if [ ! -f "${SYSTEM_DISK}" ]; then
+    for name in System.dsk Macintosh.dsk "Macintosh HD.dsk" HD.dsk; do
+        if [ -f "${BIOS_DIR}/${name}" ]; then
+            say "Moving ${name} to ${SYSTEM_DISK}..."
+            mv "${BIOS_DIR}/${name}" "${SYSTEM_DISK}"
+            break
+        fi
+    done
+fi
+if [ ! -f "${SYSTEM_DISK}" ]; then
+    # Mac OS Standard (HFS), 2 GB: the largest System 7.5 can use
+    say "Creating a 2 GB Mac hard disk (Macintosh HD)..."
+    macimage blank "${ADDON_DIR}/blank-macos-hfs-2g.bin.gz" "${SYSTEM_DISK}" 2>/dev/null || {
+        say "Could not write a formatted disk; creating an empty one (Mac OS will ask to initialize it)."
+        truncate -s 2000M "${SYSTEM_DISK}" || fail "Could not create ${SYSTEM_DISK}."
+    }
+fi
+
+if macimage has-system "${SYSTEM_DISK}"; then
+    say "Mac OS is installed on $(basename "${SYSTEM_DISK}"). Your 68k Macintosh is ready to play."
+elif [ -z "$(os_media | head -n1)" ]; then
+    say "The ROM and Macintosh HD are ready, but there is no Mac OS install CD or floppy image to start from."
+    say "Add one (System 7.5.3, 7.6.1, Mac OS 8.0 or 8.1) to ${BIOS_DIR}."
+else
+    say "Ready to install. Open F1 > Applications > 68k Mac (or pick Mac OS Desktop in ES):"
+    say "Mac OS installs by itself and returns to ES when done (5-15 minutes)."
+fi
+exit 0

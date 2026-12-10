@@ -1,0 +1,42 @@
+68K MACINTOSH INSTALL - drop games here
+========================================
+
+1. Once only: set up Mac OS. Put your own 68k Mac ROM (Quadra 650 is best)
+   and Mac OS install image (System 7.5.3, 7.6.1, Mac OS 8.0 or 8.1) in
+   /userdata/bios/basilisk and run F1 > Applications > 68k Mac.
+
+2. Copy a game into this folder, refresh the game list, and pick it in
+   "68k Macintosh Install":
+
+   File types:
+     .iso .toast .cdr .img      CD images (also hybrid Mac/PC CDs)
+     .image .dc42 .img .dsk     floppy images (Disk Copy 4.2 or plain)
+     .dmg                       Mac disk images (converted automatically)
+     .cue + .bin                CD rips (pick the .cue)
+     .dsk .hfv .hda             ready-made game disks
+     .sit .hqx .sea .cpt        StuffIt / BinHex archives
+     .bin                       MacBinary files
+
+   What happens:
+     - Ready-made game disk, game floppy, or a CD whose game runs from the
+       CD: nothing to do. It is added to 68k Macintosh straight away.
+     - CD or floppy with an installer: Mac OS starts and opens the installer
+       for you. Click through it (it installs on Macintosh HD). When the
+       installer quits, Mac OS shuts down and you are back in ES.
+     - Installer on several floppies: put them all here, named alike
+       ("Lemmings Disk 1.image", "Lemmings Disk 2.image"...), and pick
+       disk 1. All the disks are in the Mac at once, so the installer
+       never asks you to swap.
+     - Archive: it is copied onto Macintosh HD and Mac OS starts with StuffIt
+       Expander unpacking it (Expander comes with Mac OS 7.6-8.1; on System
+       7.5.3 unpack it yourself). Mac OS shuts down by itself when done.
+       If the archive held an installer, it opens next: click through it.
+
+3. The game is now in the "68k Macintosh" system. Pick it to play.
+
+PowerPC-only games don't run on a 68k Mac (use SheepShaver for those).
+"Fat" games, with both 68k and PowerPC code, run fine.
+
+Keep the CD images here: games that check for their CD use them.
+Name files like the game (e.g. "Prince of Persia.image") so scrapers find the art.
+Hotkey+Select = shut Mac OS down cleanly. Hotkey+Start = quit at once.

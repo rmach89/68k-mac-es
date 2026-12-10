@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=68k Mac Scraper
+Comment=Box art, 3D boxes and info for 68k Macintosh games (LaunchBox, plus MobyGames if you have a key)
+Exec=xterm -T "68k Mac Scraper" -geometry 110x30 -e sh -c "/userdata/system/add-ons/basilisk/scrape; echo; echo Press Enter to close.; read x"
+Icon=/userdata/system/add-ons/basilisk/art/icon-mac68k.png
+Terminal=false
+Categories=Game;batocera.linux;

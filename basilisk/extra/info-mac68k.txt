@@ -1,0 +1,35 @@
+68K MACINTOSH - your installed Mac games
+=========================================
+
+You don't need to put anything here yourself. Games appear here by
+themselves after you add them in the "68k Macintosh Install" system
+(/userdata/roms/mac68kinstall - see the info.txt there).
+
+Picking a game boots Mac OS, opens the game, and goes back to ES when you
+quit the game.
+
+  Mac OS.68k     boots to the Mac OS desktop (no game)
+  <Game>.68k     one per game, made by the add-on
+
+A .68k file is plain text. You can edit it:
+  disk /userdata/saves/mac68k/games/Dark Castle.dsk   extra hard disk
+  disk */userdata/roms/mac68kinstall/Disk 2.img       the same, read-only
+  cdrom /userdata/roms/mac68kinstall/Myst.iso         CD in the drive
+  autostart Macintosh HD:Myst:Myst                    program to open (Volume:Folder:Program)
+  launchbox 151906                                    LaunchBox game id (for the box art scraper)
+  mobygames 1234                                      MobyGames game id (for that scraper)
+
+Box art: new games get their covers and a 3D box from the free LaunchBox Games
+Database automatically. To scrape everything: F1 > 68k Mac Scraper.
+
+Controller: left stick = mouse, A = click, D-pad = arrow keys, B = Return.
+Hotkey+Select = shut Mac OS down and go back to ES. Hotkey+Start or Alt+F4 = quit at once.
+
+Saves: everything a game changes is in /userdata/saves/mac68k
+(System.dsk = Macintosh HD, games/ = game disks, shared/ = the Mac's "Unix" disk,
+xpram = the Mac's PRAM settings).
+
+Removing a game: in ES, open the game's options and choose Delete game. Its
+own disk (/userdata/saves/mac68k/games) is deleted with it, within about
+20 seconds. A game that was installed on Macintosh HD: also drag its folder
+to the Trash in Mac OS (F1 > 68k Mac).
