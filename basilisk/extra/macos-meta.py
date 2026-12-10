@@ -24,6 +24,10 @@ FIELDS = (
     ("genre", "Operating System"),
     ("players", "1"),
     ("lang", "en"),
+    # the Mac OS 8.1 box (copied into images/ by install.sh)
+    ("image", "./images/Mac OS-box3d.png"),
+    ("boxart", "./images/Mac OS-box3d.png"),
+    ("thumbnail", "./images/Mac OS-box3d.png"),
 )
 
 

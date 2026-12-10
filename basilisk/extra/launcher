@@ -100,7 +100,7 @@ find_rom() { macimage find-rom "${BIOS_DIR}" 2>/dev/null; }
 # (Disk Copy 4.2 .image files are converted to plain images first)
 FLOPPY_MAX=$((2 * 1024 * 1024))
 os_media() {
-    find "${BIOS_DIR}" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
+    find "${BIOS_DIR}" -maxdepth 1 \( -type f -o -type l \) \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
         -o -iname '*.image' -o -iname '*.dc42' -o -iname '*.dsk' -o -iname '*.dmg' \) ! -iname 'System.dsk' | sort
 }
 is_cd_image() {   # a CD (or anything bigger than a floppy), not a floppy/disk image
@@ -218,7 +218,7 @@ setup)
             if [ -n "${installer}" ]; then
                 export BASILISK_AUTOINSTALL="${installer}"
                 exit_app="${installer##*:}"
-                notify "Installing Mac OS by itself (about 10-20 minutes). Leave the controller alone; it returns to ES when done."
+                notify "Installing Mac OS by itself (about 5-15 minutes). Leave the controller alone; it returns to ES when done."
             fi
         fi
     fi

@@ -14,7 +14,7 @@ index d5ba6821..0b1e1ed8 100644
  			D(bug("stream: work_size %d\n", work_size));
  			if (work_size > stream_len)
 diff --git a/BasiliskII/src/SDL/video_sdl2.cpp b/BasiliskII/src/SDL/video_sdl2.cpp
-index 3c116e67..78379ffb 100644
+index 3c116e67..e7e2fc44 100644
 --- a/BasiliskII/src/SDL/video_sdl2.cpp
 +++ b/BasiliskII/src/SDL/video_sdl2.cpp
 @@ -910,8 +910,148 @@ static SDL_Surface *init_sdl_video(int width, int height, int depth, Uint32 flag
@@ -180,7 +180,7 @@ index 3c116e67..78379ffb 100644
      // Copy the texture to the display
      if (SDL_RenderCopy(sdl_renderer, sdl_texture, NULL, NULL) != 0) {
  		return -1;
-@@ -2335,8 +2482,281 @@ static int SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
+@@ -2335,8 +2482,361 @@ static int SDLCALL on_sdl_event_generated(void *userdata, SDL_Event * event)
  }
  
  
@@ -316,13 +316,75 @@ index 3c116e67..78379ffb 100644
 +	return n >= 3 && strncmp(want_norm, cur, n) == 0;
 +}
 +
++// Click a button of the frontmost window by its title, for dialogs whose
++// button isn't the default one (Return does nothing), such as the software
++// license's Agree. The buttons are the window's controls (WindowList at
++// $9D6; controlList, nextWindow and visible in the WindowRecord).
++static Uint32 ai_click_at = 0;		// SDL ticks of a pending mouse press (0 = none)
++static int ai_click_phase = 0;
++
++static bool ai_click_button(void)
++{
++	static const char *wanted[] = {"agree", "accept", "install", "start", "continue", "ok", "yes", "quit", "done", NULL};
++	uint32 win = ReadMacInt32(0x9d6);
++	for (int guard = 0; win && guard < 64 && !ReadMacInt8(win + 0x6e); guard++)
++		win = ReadMacInt32(win + 0x90);
++	if (!win) return false;
++	int org_top, org_left;
++	if ((ReadMacInt16(win + 6) & 0xc000) == 0xc000) {	// color window: bounds of its PixMap
++		uint32 pm = ReadMacInt32(win + 2);
++		if (!pm || !(pm = ReadMacInt32(pm))) return false;
++		org_top = (int16)ReadMacInt16(pm + 6);
++		org_left = (int16)ReadMacInt16(pm + 8);
++	} else {
++		org_top = (int16)ReadMacInt16(win + 8);
++		org_left = (int16)ReadMacInt16(win + 10);
++	}
++	int best = -1, bx = 0, by = 0;
++	char found[32] = "";
++	uint32 ch = ReadMacInt32(win + 0x8c);
++	for (int guard = 0; ch && guard < 64; guard++) {
++		uint32 c = ReadMacInt32(ch);
++		if (!c) break;
++		int len = ReadMacInt8(c + 40);
++		char title[32];
++		int n = 0;
++		for (int i = 0; i < len && n < 31; i++) {
++			unsigned char ch8 = ReadMacInt8(c + 41 + i);
++			if ((ch8 >= 'A' && ch8 <= 'Z') || (ch8 >= 'a' && ch8 <= 'z'))
++				title[n++] = (ch8 >= 'A' && ch8 <= 'Z') ? ch8 - 'A' + 'a' : ch8;
++		}
++		title[n] = 0;
++		if (ReadMacInt8(c + 16) && ReadMacInt8(c + 17) != 255) {	// visible and active
++			for (int w = 0; wanted[w] && (best < 0 || w < best); w++) {
++				if (strcmp(title, wanted[w]) == 0) {
++					int top = (int16)ReadMacInt16(c + 8), left = (int16)ReadMacInt16(c + 10);
++					int bottom = (int16)ReadMacInt16(c + 12), right = (int16)ReadMacInt16(c + 14);
++					best = w;
++					bx = (left + right) / 2 - org_left;
++					by = (top + bottom) / 2 - org_top;
++					strncpy(found, title, sizeof(found) - 1);
++				}
++			}
++		}
++		ch = ReadMacInt32(c);				// nextControl
++	}
++	if (best < 0) return false;
++	ADBMouseMoved(bx, by);
++	ai_click_at = SDL_GetTicks() + 300;
++	ai_click_phase = 1;
++	fprintf(stderr, "68k Mac install: clicking \"%s\" at %d,%d\n", found, bx, by);
++	return true;
++}
++
 +static void autoinstall_tick(void)
 +{
 +	static int stage = -1;			// -1 init, 0 wait desktop, 1 typing, 2 wait installer, 3 driving, 4 done
 +	static char path[256], app_norm[32];
 +	static Uint32 t0 = 0, last_check = 0, still_since = 0, last_press = 0, hash = 0, stage_since = 0;
 +	static int tries = 0;
-+	static bool installer_seen = false;
++	static bool installer_seen = false, return_failed = false;
++	static Uint32 hash_at_press = 0;
 +	Uint32 now = SDL_GetTicks();
 +
 +	if (stage == -1) {
@@ -337,6 +399,18 @@ index 3c116e67..78379ffb 100644
 +		t0 = stage_since = now;
 +	}
 +	if (stage == 4) return;
++
++	// a pending button click: press, then release
++	if (ai_click_phase && (Sint32)(now - ai_click_at) >= 0) {
++		if (ai_click_phase == 1) {
++			ADBMouseDown(0);
++			ai_click_at = now + 150;
++			ai_click_phase = 2;
++		} else {
++			ADBMouseUp(0);
++			ai_click_phase = 0;
++		}
++	}
 +
 +	// send queued key events
 +	while (ai_head < ai_tail && now >= ai_queue[ai_head].at) {
@@ -412,11 +486,17 @@ index 3c116e67..78379ffb 100644
 +		if (ai_front_is(app_norm)) {
 +			installer_seen = true;
 +			if (still > 8000 && now - last_press > 8000) {
-+				ADBKeyDown(0x24);
-+				ADBKeyUp(0x24);
++				// Return pressed last time and nothing changed: the dialog has
++				// no default button, so click the right one instead
++				return_failed = last_press && h == hash_at_press;
++				if (!(return_failed && ai_click_button())) {
++					ADBKeyDown(0x24);
++					ADBKeyUp(0x24);
++					fprintf(stderr, "68k Mac install: Return\n");
++				}
++				hash_at_press = h;
 +				last_press = now;
 +				still_since = now;
-+				fprintf(stderr, "68k Mac install: Return\n");
 +			}
 +		} else if (installer_seen && now - stage_since > 5000) {
 +			stage = 4;		// the installer quit; BASILISK_EXIT_APP shuts down
@@ -462,7 +542,7 @@ index 3c116e67..78379ffb 100644
  	SDL_Event events[10];
  	const int n_max_events = sizeof(events) / sizeof(events[0]);
  	int n_events;
-@@ -2461,9 +2881,24 @@ static void handle_events(void)
+@@ -2461,9 +2961,24 @@ static void handle_events(void)
  
  			// Window "close" widget clicked
  			case SDL_QUIT:

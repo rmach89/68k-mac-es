@@ -30,7 +30,7 @@ MOBY_CONF="/userdata/system/configs/basilisk/mobygames.conf"
 SRC="${BASILISK_SRC:-}"
 WORK_DIR="/userdata/system/.basilisk-install-tmp"
 STEP=0
-STEPS=33
+STEPS=34
 
 fail() {
     echo "ERROR: $1"
@@ -105,7 +105,7 @@ main() {
     done
     fetch uninstall.sh "${ADDON_DIR}/uninstall.sh"
     chmod +x "${ADDON_DIR}/launcher" "${ADDON_DIR}/setup" "${ADDON_DIR}/quit" "${ADDON_DIR}/scrape" "${ADDON_DIR}/cleanup" "${ADDON_DIR}/uninstall.sh"
-    for f in logo-mac68k.png logo-mac68kinstall.png background-mac68k.jpg icon-mac68k.png icon-basilisk.png icon-uninstall.png; do
+    for f in logo-mac68k.png logo-mac68kinstall.png background-mac68k.jpg icon-mac68k.png icon-basilisk.png icon-uninstall.png macos-box3d.png; do
         fetch "basilisk/extra/art/${f}" "${ADDON_DIR}/art/${f}"
     done
 
@@ -138,7 +138,10 @@ main() {
     if [ ! -e "${ROM_DIR}/Mac OS.68k" ]; then
         printf '# Boots Mac OS to the desktop.\n' > "${ROM_DIR}/Mac OS.68k"
     fi
-    # Its description, developer, date... in the game list (empty fields only)
+    # Its box art (the Mac OS 8.1 box) and description, developer, date... in
+    # the game list (empty fields only, so art you set yourself is kept)
+    mkdir -p "${ROM_DIR}/images"
+    [ -e "${ROM_DIR}/images/Mac OS-box3d.png" ] || cp -f "${ADDON_DIR}/art/macos-box3d.png" "${ROM_DIR}/images/Mac OS-box3d.png"
     python3 "${ADDON_DIR}/macos-meta.py" || echo "WARNING: could not add the Mac OS details to the game list."
     cat > "${BIOS_DIR}/info.txt" <<'EOF'
 68k Mac (Basilisk II) needs two things of your own here:
@@ -195,7 +198,7 @@ EOF
 
     # Mac OS: the user's own install CD image (asked for when there is a terminal)
     os_image="${BASILISK_OS:-}"
-    have_os_image() { [ -n "$(find "${BIOS_DIR}" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.dmg' -o -iname '*.img' -o -iname '*.image' -o -iname '*.dsk' \) ! -iname System.dsk 2>/dev/null | head -n1)" ]; }
+    have_os_image() { [ -n "$(find "${BIOS_DIR}" -maxdepth 1 \( -type f -o -type l \) \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.dmg' -o -iname '*.img' -o -iname '*.image' -o -iname '*.dsk' \) ! -iname System.dsk 2>/dev/null | head -n1)" ]; }
     if [ -z "${os_image}" ] && [ ! -f "${SAVES_DIR}/System.dsk" ] && ! have_os_image \
             && command -v dialog >/dev/null 2>&1 && [ -r /dev/tty ]; then
         os_image="$(dialog --title "${APP_NAME}: Mac OS" --timeout 300 --inputbox \

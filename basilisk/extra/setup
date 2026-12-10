@@ -37,7 +37,7 @@ macimage() { python3 "${MACIMAGE}" "$@"; }
 mkdir -p "${BIOS_DIR}"
 
 os_media() {
-    find "${BIOS_DIR}" -maxdepth 1 -type f \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
+    find "${BIOS_DIR}" -maxdepth 1 \( -type f -o -type l \) \( -iname '*.iso' -o -iname '*.toast' -o -iname '*.cdr' -o -iname '*.img' \
         -o -iname '*.image' -o -iname '*.dc42' -o -iname '*.dsk' -o -iname '*.dmg' \) ! -iname 'System.dsk' | sort
 }
 
