@@ -141,7 +141,11 @@ main() {
     # Its box art (the Mac OS 8.1 box) and description, developer, date... in
     # the game list (empty fields only, so art you set yourself is kept)
     mkdir -p "${ROM_DIR}/images"
-    [ -e "${ROM_DIR}/images/Mac OS-box3d.png" ] || cp -f "${ADDON_DIR}/art/macos-box3d.png" "${ROM_DIR}/images/Mac OS-box3d.png"
+    # (an older copy this add-on shipped is replaced; art you put there yourself is kept)
+    box="${ROM_DIR}/images/Mac OS-box3d.png"
+    if [ ! -e "${box}" ] || [ "$(md5sum < "${box}" | cut -d' ' -f1)" = "bf7e2b56875a98540f53817f889769d9" ]; then
+        cp -f "${ADDON_DIR}/art/macos-box3d.png" "${box}"
+    fi
     python3 "${ADDON_DIR}/macos-meta.py" || echo "WARNING: could not add the Mac OS details to the game list."
     cat > "${BIOS_DIR}/info.txt" <<'EOF'
 68k Mac (Basilisk II) needs two things of your own here:
