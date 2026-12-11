@@ -143,7 +143,7 @@ main() {
     mkdir -p "${ROM_DIR}/images"
     # (an older copy this add-on shipped is replaced; art you put there yourself is kept)
     box="${ROM_DIR}/images/Mac OS-box3d.png"
-    if [ ! -e "${box}" ] || [ "$(md5sum < "${box}" | cut -d' ' -f1)" = "bf7e2b56875a98540f53817f889769d9" ]; then
+    if [ ! -e "${box}" ] || case "$(md5sum < "${box}" | cut -d' ' -f1)" in bf7e2b56875a98540f53817f889769d9|895a2fc7f37abd4e368e42d94711ea63) true ;; *) false ;; esac; then
         cp -f "${ADDON_DIR}/art/macos-box3d.png" "${box}"
     fi
     python3 "${ADDON_DIR}/macos-meta.py" || echo "WARNING: could not add the Mac OS details to the game list."
